@@ -257,44 +257,40 @@ async function settle(payload) {
 }
 
 // ---------- ФИЗИКА ШАРИКА (сервер считает полёт, клиент его проигрывает) ----------
-// Поле 340×260, центр диска (170,130). Шарик вылетает из центра в случайную сторону,
-// отскакивает от стен и ледяных тумб, теряет скорость и останавливается.
+// Поле 340×260, центр (170,130). Шарик вылетает из центра в случайную сторону и
+// отскакивает от стен около 5 секунд, затем плавно тормозит и останавливается (всего 7 с).
 // Зона, где он остановился (угол от центра), — выигрышная.
-const PHYS = {W: 340, H: 260, CX: 170, CY: 130, BR: 7, PEG_R: 7, DT: 1 / 60, STEPS: 420,
-              DAMP: 0.985, REST_W: 0.85, REST_P: 0.8, REST_STOP: 8};
-const PEGS = [[110, 90], [230, 90], [170, 60], [110, 170], [230, 170], [170, 200]];
+const PHYS = {W: 340, H: 260, CX: 170, CY: 130, BR: 7, DT: 1 / 60, STEPS: 420,
+              FLY_STEPS: 300, REST_W: 0.92, REST_STOP: 3};   // 300 шагов = 5 с полёта, 120 шагов = 2 с торможения
 const MAX_PHYS_TRIES = 2000;
 
 // Один вариант полёта. Под-seed = HMAC(seed, "phys|i"), поэтому любой может повторить расчёт.
 function simBall(seedHex, i) {
   const h = crypto.createHmac("sha256", seedHex).update("phys|" + i).digest();
   const ang = h.readUInt32BE(0) / 4294967296 * Math.PI * 2;
-  const sp = 700 + h.readUInt32BE(4) / 4294967296 * 300;     // стартовая скорость 700–1000 px/с
+  const sp = 800 + h.readUInt32BE(4) / 4294967296 * 300;     // стартовая скорость 800–1100 px/с
   let x = PHYS.CX, y = PHYS.CY, vx = Math.cos(ang) * sp, vy = Math.sin(ang) * sp;
+  const v0 = sp;
   const pts = [[x, y]];
   const BR = PHYS.BR;
   for (let s = 0; s < PHYS.STEPS; s++) {
+    if (s >= PHYS.FLY_STEPS) {
+      // Торможение: скорость плавно падает до нуля по квадрату (ease-out), направление сохраняется
+      const u = (s - PHYS.FLY_STEPS + 1) / (PHYS.STEPS - PHYS.FLY_STEPS);
+      const sc = Math.pow(Math.max(0, 1 - u), 2) / Math.max(1e-9, Math.hypot(vx, vy) / v0 || 1);
+      vx *= sc; vy *= sc;
+    }
     x += vx * PHYS.DT; y += vy * PHYS.DT;
     if (x < BR) { x = 2 * BR - x; vx = Math.abs(vx) * PHYS.REST_W; }
     else if (x > PHYS.W - BR) { x = 2 * (PHYS.W - BR) - x; vx = -Math.abs(vx) * PHYS.REST_W; }
     if (y < BR) { y = 2 * BR - y; vy = Math.abs(vy) * PHYS.REST_W; }
     else if (y > PHYS.H - BR) { y = 2 * (PHYS.H - BR) - y; vy = -Math.abs(vy) * PHYS.REST_W; }
-    for (const [px, py] of PEGS) {
-      const dx = x - px, dy = y - py, d = Math.hypot(dx, dy), min = BR + PHYS.PEG_R;
-      if (d < min && d > 1e-6) {
-        const nx = dx / d, ny = dy / d;
-        x = px + nx * min; y = py + ny * min;
-        const vn = vx * nx + vy * ny;
-        if (vn < 0) { vx -= (1 + PHYS.REST_P) * vn * nx; vy -= (1 + PHYS.REST_P) * vn * ny; }
-      }
-    }
-    vx *= PHYS.DAMP; vy *= PHYS.DAMP;
     pts.push([x, y]);
   }
   const dxr = x - PHYS.CX, dyr = y - PHYS.CY;
   const f = ((Math.atan2(dyr, dxr) + 2 * Math.PI) % (2 * Math.PI)) / (2 * Math.PI);
   const stopped = Math.hypot(vx, vy) < PHYS.REST_STOP;
-  const tooClose = Math.hypot(dxr, dyr) < 12;                // шарик встал прямо в центре — неоднозначно
+  const tooClose = Math.hypot(dxr, dyr) < 12;
   return {pts: pts, rest: [x, y], f: f, ok: stopped && !tooClose};
 }
 // Зона по доле круга f (0..1): зоны идут по часовой от верха, в порядке игроков
