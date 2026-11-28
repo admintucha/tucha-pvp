@@ -125,6 +125,7 @@ function newRound() {
     phase: "waiting",                 // waiting → countdown → locking → launch → result
     players: [],                      // {userid,name,photo,color,amount,bets:[{id,amount}]}
     endsAt: 0, launchEndsAt: 0, launchMs: LAUNCH_MS,
+    rot: crypto.randomInt(0, 1000000) / 1000000,   // случайный поворот поля: зоны каждый раунд в новых местах
     result: null, settled: false
   };
   broadcast();
@@ -132,7 +133,7 @@ function newRound() {
 const total = () => money(round.players.reduce((s, p) => s + p.amount, 0));
 function publicRound() {
   return {
-    id: round.id, phase: round.phase, total: total(), fee: FEE_PERCENT, now: Date.now(),
+    id: round.id, phase: round.phase, total: total(), fee: FEE_PERCENT, now: Date.now(), rot: round.rot,
     endsAt: round.endsAt, launchEndsAt: round.launchEndsAt, launchMs: round.launchMs,
     players: round.players.map(p => ({ userid: p.userid, name: p.name, photo: p.photo, color: p.color, amount: money(p.amount) })),
     result: round.result
