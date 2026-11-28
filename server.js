@@ -20,10 +20,14 @@ const http = require("http");
 const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
 
+// Ищем настройки под разными именами (в старой версии сервера переменные могли называться иначе)
+// и, если имя нестандартное, находим значение по виду: токен бота «123456:ABC...», адрес «https://script.google.com/...».
+function envFirst(names) { for (const n of names) { const v = String(process.env[n] || "").trim(); if (v) return v; } return ""; }
+function envFind(re) { for (const k of Object.keys(process.env)) { const v = String(process.env[k] || "").trim(); if (re.test(v)) return v; } return ""; }
+const BOT_TOKEN = envFirst(["TELEGRAM_BOT_TOKEN", "BOT_TOKEN", "TG_BOT_TOKEN", "TELEGRAM_TOKEN", "TG_TOKEN", "TOKEN"]) || envFind(/^\d{6,}:[A-Za-z0-9_-]{30,}$/);
+const WEBAPP_URL = envFirst(["WEBAPP_URL", "GAS_URL", "SCRIPT_URL", "APPS_SCRIPT_URL", "GOOGLE_SCRIPT_URL", "WEB_APP_URL", "API_URL"]) || envFind(/^https:\/\/script\.google(usercontent)?\.com\//);
+const PVP_SECRET = envFirst(["PVP_SECRET", "SECRET", "BRIDGE_SECRET", "PVP_KEY", "GAS_SECRET", "SCRIPT_SECRET"]);
 const PORT = Number(process.env.PORT) || 3000;
-const BOT_TOKEN = String(process.env.TELEGRAM_BOT_TOKEN || "").trim();
-const WEBAPP_URL = String(process.env.WEBAPP_URL || "").trim();
-const PVP_SECRET = String(process.env.PVP_SECRET || "").trim();
 const TEST_MODE = process.env.NODE_ENV === "test";   // только для локальных тестов: без проверки Telegram
 
 const FEE_PERCENT = Number(process.env.FEE_PERCENT) || 8;
@@ -265,6 +269,7 @@ setInterval(() => { wss.clients.forEach(ws => { if (!ws.alive) return ws.termina
 
 // ---------- старт ----------
 (async function start() {
+  log("Настройки: TELEGRAM_BOT_TOKEN " + (BOT_TOKEN ? "найден" : "НЕ НАЙДЕН") + ", WEBAPP_URL " + (WEBAPP_URL ? "найден" : "НЕ НАЙДЕН") + ", PVP_SECRET " + (PVP_SECRET ? "найден" : "НЕ НАЙДЕН"));
   if (!TEST_MODE) {
     // после перезапуска возвращаем все открытые ставки прошлых раундов
     for (let i = 0; i < 5; i++) {
