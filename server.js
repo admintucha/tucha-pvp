@@ -275,10 +275,11 @@ function simBall(seedHex, i) {
   const BR = PHYS.BR;
   for (let s = 0; s < PHYS.STEPS; s++) {
     if (s >= PHYS.FLY_STEPS) {
-      // Торможение: скорость плавно падает до нуля по квадрату (ease-out), направление сохраняется
-      const u = (s - PHYS.FLY_STEPS + 1) / (PHYS.STEPS - PHYS.FLY_STEPS);
-      const sc = Math.pow(Math.max(0, 1 - u), 2) / Math.max(1e-9, Math.hypot(vx, vy) / v0 || 1);
-      vx *= sc; vy *= sc;
+      // Торможение: скорость по косинусу (ease-in-out) — без рывка в начале и без резкой остановки в конце
+      const u = (s - PHYS.FLY_STEPS + 1) / (PHYS.STEPS - PHYS.FLY_STEPS);     // 0..1
+      const target = v0 * 0.5 * (1 + Math.cos(Math.PI * u));
+      const cur = Math.hypot(vx, vy);
+      if (cur > 1e-9) { const k = target / cur; vx *= k; vy *= k; }
     }
     x += vx * PHYS.DT; y += vy * PHYS.DT;
     if (x < BR) { x = 2 * BR - x; vx = Math.abs(vx) * PHYS.REST_W; }
