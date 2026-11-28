@@ -218,6 +218,9 @@ async function lockRound() {
   round.phase = "launch"; round.launchMs = LAUNCH_MS; round.launchEndsAt = Date.now() + LAUNCH_MS;
   log("round", round.id, "pool", pool, "winner", winner.name, "payout", payout);
   broadcast();
+  // Считаемся с таблицей СРАЗУ, пока шарик летит: к остановке шарика результат уже готов, ждать банк не придётся.
+  round.settleP = settleWithRetry();
+  round.settleP.catch(() => {});
   const id = round.id;
   timer = setTimeout(() => locked(() => { if (round.id === id && round.phase === "launch") return finishRound(); }), LAUNCH_MS);
 }
@@ -236,7 +239,7 @@ async function settleWithRetry() {
 }
 
 async function finishRound() {
-  const res = await settleWithRetry();
+  const res = await (round.settleP || settleWithRetry());
   round.phase = "result"; round.settled = true;
   if (res && res.balances) Object.keys(res.balances).forEach(uid => sendBalance(uid, res.balances[uid]));
   history.unshift({ name: round.result.winner.name, payout: round.result.payout, total: total() });
