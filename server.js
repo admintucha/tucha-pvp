@@ -1,16 +1,12 @@
 "use strict";
 // =====================================================
-// TUCHA GAMES — PvP-сервер (рулетка-джекпот в реальном времени)
-// Запускается на Render. Баланс игроков остаётся в твоей Google Таблице:
-// сервер ходит в Apps Script через «мост» (действия pvp_*), защищённый секретом.
+// TUCHA GAMES — «ЛЕДЯНАЯ АРЕНА» (PvP-сервер, Render)
+// Раунд: ставки → отсчёт → запуск шарика → результат → новый раунд.
+// Победитель выбирается на сервере (HMAC от seed раунда), честность: commit–reveal.
+// Баланс остаётся в Google Таблице: мост pvp_* в Code.gs (Code.gs менять не нужно).
 //
-// v2: СТИКЕРЫ — сообщение {type:"emote", id} от игрока рассылается ВСЕМ подключённым:
-//     {type:"emote", userid, name, id}
-//
-// Переменные окружения (Render → Environment):
-//   BOT_TOKEN        — токен Telegram-бота (тот же, что в Script Properties)
-//   APPS_SCRIPT_URL  — адрес твоего веб-приложения Apps Script (…/exec)
-//   PVP_SECRET       — длинный случайный пароль; такой же в Script Properties
+// Render → Environment: BOT_TOKEN, APPS_SCRIPT_URL, PVP_SECRET (как раньше)
+// Необязательные: COUNTDOWN_MS (15000), LAUNCH_MS (7000), RESULT_MS (6000), FEE_PCT (8)
 // =====================================================
 const http = require("http");
 const crypto = require("crypto");
@@ -25,24 +21,21 @@ if (!BOT_TOKEN || !SCRIPT_URL || !PVP_SECRET) {
   process.exit(1);
 }
 
-// ---------- НАСТРОЙКИ ИГРЫ ----------
-const FEE_PCT = 8;                                        // комиссия, % от банка
-const MIN_CENTS = 10;                                     // мин. ставка $0.10
-const MAX_CENTS = 10000;                                  // макс. суммарно на игрока за раунд $100
-const COUNTDOWN_MS = Number(process.env.COUNTDOWN_MS) || 30000; // обратный отсчёт после входа 2-го игрока
-const SPIN_MS = Number(process.env.SPIN_MS) || 7000;      // длительность вращения колеса
-const RESULT_MS = Number(process.env.RESULT_MS) || 6000;  // показ победителя до нового раунда
-const COLORS = ["#ef4444", "#3b82f6", "#22c55e", "#f59e0b", "#a855f7", "#ec4899", "#14b8a6", "#f97316", "#84cc16", "#06b6d4"];
-
-// Разрешённые стикеры (те же id, что в index.html → PV_EMO)
+// ---------- НАСТРОЙКИ ----------
+const FEE_PCT = Number(process.env.FEE_PCT) || 8;
+const MIN_CENTS = 10;                                             // мин. ставка $0.10
+const MAX_CENTS = 10000;                                          // макс. на игрока за раунд $100
+const COUNTDOWN_MS = Number(process.env.COUNTDOWN_MS) || 15000;   // отсчёт после входа 2-го игрока
+const LAUNCH_MS = Number(process.env.LAUNCH_MS) || 7000;          // полёт шарика и вращение диска
+const RESULT_MS = Number(process.env.RESULT_MS) || 6000;          // показ победителя
+const COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f472b6", "#fb923c", "#2dd4bf", "#60a5fa", "#e879f9", "#facc15"];
 const EMOTES = {fire: 1, heart: 1, like: 1, dislike: 1, sad: 1, laugh: 1, wow: 1, money: 1, luck: 1};
-const EMOTE_GAP_MS = 100;                                 // не чаще ~10 стикеров в секунду от одного игрока
+const EMOTE_GAP_MS = 100;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const safeName = s => String(s || "Игрок").replace(/[<>&"']/g, "").slice(0, 20) || "Игрок";
-
-// Ссылка на аватарку из Telegram: пропускаем только https и разумную длину
 const safePhoto = s => { s = String(s || ""); return /^https:\/\/[^\s"'<>]{4,300}$/.test(s) ? s : ""; };
+const sha256 = s => crypto.createHash("sha256").update(s).digest("hex");
 
 // ---------- МОСТ К APPS SCRIPT ----------
 async function bridge(action, payload, tries, retryAll) {
@@ -79,8 +72,8 @@ function verifyInitData(initData) {
   const hash = params.get("hash");
   if (!hash) throw new Error("Открой игру через Telegram.");
   params.delete("hash");
-  const check = Array.from(params.entries()).sort(function (a, b) { return a[0] < b[0] ? -1 : 1; })
-    .map(function (kv) { return kv[0] + "=" + kv[1]; }).join("\n");
+  const check = Array.from(params.entries()).sort((a, b) => (a[0] < b[0] ? -1 : 1))
+    .map(kv => kv[0] + "=" + kv[1]).join("\n");
   const secret = crypto.createHmac("sha256", "WebAppData").update(BOT_TOKEN).digest();
   const calc = crypto.createHmac("sha256", secret).update(check).digest("hex");
   const a = Buffer.from(calc), b = Buffer.from(hash);
@@ -94,56 +87,68 @@ function verifyInitData(initData) {
 }
 
 // ---------- СОСТОЯНИЕ РАУНДА ----------
+// phase: waiting → countdown → locking → launch → result → (новый раунд)
 let ready = false;          // true после возврата «зависших» ставок при запуске
 let history = [];           // последние победители
-let round = newRound();
 const failedSettles = [];   // выплаты, которые не прошли — повторяем
 
 function newRound() {
-  return {id: crypto.randomUUID(), phase: "waiting", endsAt: 0, spinEndsAt: 0, bets: [], pending: 0, pendingBy: new Map(), result: null};
+  const seed = crypto.randomBytes(32).toString("hex");
+  return {
+    id: crypto.randomUUID(), seed: seed, commit: sha256(seed),
+    phase: "waiting", endsAt: 0, launchEndsAt: 0,
+    bets: [], pending: 0, pendingBy: new Map(), result: null, timer: null
+  };
 }
+let round = newRound();
+
+function isOpen(r) { return r.phase === "waiting" || r.phase === "countdown"; }
+
 function aggregate(r) {
   const map = new Map();
-  r.bets.forEach(function (b) {
+  r.bets.forEach(b => {
     let p = map.get(b.userid);
-    if (!p) { p = {userid: b.userid, name: b.name, photo: b.photo || "", cents: 0, color: COLORS[map.size % COLORS.length]}; map.set(b.userid, p); }
+    if (!p) {
+      p = {userid: b.userid, name: b.name, photo: b.photo || "", cents: 0, color: COLORS[map.size % COLORS.length]};
+      map.set(b.userid, p);
+    }
     p.cents += b.cents;
   });
   return Array.from(map.values());
 }
 function userCents(r, uid) {
-  return r.bets.reduce(function (s, b) { return b.userid === uid ? s + b.cents : s; }, 0) + (r.pendingBy.get(uid) || 0);
+  return r.bets.reduce((s, b) => (b.userid === uid ? s + b.cents : s), 0) + (r.pendingBy.get(uid) || 0);
 }
 function publicState() {
-  const ps = aggregate(round), total = ps.reduce(function (s, p) { return s + p.cents; }, 0);
+  const ps = aggregate(round), total = ps.reduce((s, p) => s + p.cents, 0);
+  const res = round.result ? {
+    winner: round.result.winner, fraction: round.result.fraction,
+    seed: round.seed,                       // seed раскрываем только когда исход уже определён
+    payout: round.result.payout, total: round.result.total
+  } : null;
   return {type: "state", history: history, round: {
-    id: round.id, phase: round.phase, endsAt: round.endsAt, spinEndsAt: round.spinEndsAt, now: Date.now(),
-    players: ps.map(function (p) { return {userid: p.userid, name: p.name, photo: p.photo, amount: p.cents / 100, color: p.color}; }),
-    total: total / 100, min: MIN_CENTS / 100, max: MAX_CENTS / 100, fee: FEE_PCT, result: round.result}};
+    id: round.id, phase: round.phase, commit: round.commit,
+    endsAt: round.endsAt, launchEndsAt: round.launchEndsAt, launchMs: LAUNCH_MS, now: Date.now(),
+    players: ps.map(p => ({userid: p.userid, name: p.name, photo: p.photo, amount: p.cents / 100, color: p.color})),
+    total: total / 100, min: MIN_CENTS / 100, max: MAX_CENTS / 100, fee: FEE_PCT, result: res}};
 }
 
 // ---------- РАССЫЛКА ----------
-const server = http.createServer(function (req, res) { res.writeHead(200, {"Content-Type": "text/plain"}); res.end("tucha pvp ok"); });
+const server = http.createServer((req, res) => { res.writeHead(200, {"Content-Type": "text/plain"}); res.end("tucha arena ok"); });
 const wss = new WebSocketServer({server: server, maxPayload: 4096});
 
 function send(ws, obj) { if (ws.readyState === 1) ws.send(JSON.stringify(obj)); }
-function broadcastState() {
-  const data = JSON.stringify(publicState());
-  wss.clients.forEach(function (c) { if (c.user && c.readyState === 1) c.send(data); });
-}
 function broadcast(obj) {
   const data = JSON.stringify(obj);
-  wss.clients.forEach(function (c) { if (c.user && c.readyState === 1) c.send(data); });
+  wss.clients.forEach(c => { if (c.user && c.readyState === 1) c.send(data); });
 }
+function broadcastState() { broadcast(publicState()); }
 function notifyBalances(map) {
   if (!map) return;
-  wss.clients.forEach(function (c) {
-    if (c.user && map[c.user.id] !== undefined) send(c, {type: "balance", balance: map[c.user.id]});
-  });
+  wss.clients.forEach(c => { if (c.user && map[c.user.id] !== undefined) send(c, {type: "balance", balance: map[c.user.id]}); });
 }
 
 // ---------- СТИКЕРЫ ----------
-// Игрок шлёт {type:"emote", id:"fire"} → все авторизованные получают {type:"emote", userid, name, id}.
 function handleEmote(ws, m) {
   const id = String(m.id || "");
   if (!EMOTES[id]) return;
@@ -157,17 +162,26 @@ function handleEmote(ws, m) {
 async function handleBet(ws, m) {
   const u = ws.user, r = round;
   if (!ready) return send(ws, {type: "error", message: "Сервер запускается, подожди 10 секунд."});
-  if (r.phase !== "waiting" && r.phase !== "countdown") return send(ws, {type: "error", message: "Ставки закрыты. Дождись следующего раунда."});
+  if (!isOpen(r)) return send(ws, {type: "error", message: "Ставки закрыты. Дождись следующего раунда."});
   const cents = Math.round(Number(m.amount) * 100);
   if (!Number.isInteger(cents) || cents < MIN_CENTS || cents > MAX_CENTS) return send(ws, {type: "error", message: "Ставка от $0.10 до $100."});
-  if (userCents(r, u.id) + cents > MAX_CENTS) return send(ws, {type: "error", message: "Максимум $100 на раунд."});
+  if (userCents(r, u.id) + cents > MAX_CENTS) return send(ws, {type: "error", message: "Максимум $100 за раунд."});
   if (ws.betting || ws.cancelling) return;
+
   ws.betting = true;
   r.pending++;
   r.pendingBy.set(u.id, (r.pendingBy.get(u.id) || 0) + cents);
   try {
     const betId = crypto.randomUUID();
     const d = await bridge("pvp_bet", {userid: u.id, round_id: r.id, bet_id: betId, amount: cents / 100});
+
+    // Раунд закрылся, пока шёл запрос: возвращаем деньги, в раунд ставку не добавляем.
+    if (!isOpen(r)) {
+      const back = await bridge("pvp_cancel", {userid: u.id, round_id: r.id, bet_ids: [betId]}, 3, true);
+      send(ws, {type: "balance", balance: back.balance});
+      return send(ws, {type: "error", message: "Ставки уже закрыты. Деньги вернулись."});
+    }
+
     r.bets.push({betId: betId, userid: u.id, name: u.name, photo: u.photo, cents: cents});
     send(ws, {type: "balance", balance: d.balance});
     send(ws, {type: "bet_ok"});
@@ -182,42 +196,33 @@ async function handleBet(ws, m) {
   }
 }
 
-
-// Отмена всех ставок подключённого игрока в текущем раунде.
-// pending не позволяет finishRound начать расчёт до ответа Apps Script.
+// Отмена всех ставок игрока в текущем раунде (пока раунд открыт).
 async function handleCancelBet(ws) {
   const u = ws.user, r = round;
   if (!ready) return send(ws, {type: "error", message: "Сервер запускается. Попробуй ещё раз."});
-  if (r.phase !== "waiting" && r.phase !== "countdown") {
-    return send(ws, {type: "error", message: "Раунд уже закрывается. Отменить ставку нельзя."});
-  }
+  if (!isOpen(r)) return send(ws, {type: "error", message: "Раунд уже закрывается. Отменить ставку нельзя."});
   if (ws.betting || ws.cancelling || (r.pendingBy.get(u.id) || 0) > 0) {
     return send(ws, {type: "error", message: "Дождись подтверждения текущей операции."});
   }
-
-  const mine = r.bets.filter(function (b) { return b.userid === u.id; });
+  const mine = r.bets.filter(b => b.userid === u.id);
   if (!mine.length) return send(ws, {type: "error", message: "У тебя нет ставки для отмены."});
 
   ws.cancelling = true;
   r.pending++;
-  const betIds = mine.map(function (b) { return b.betId; });
+  const betIds = mine.map(b => b.betId);
+  const localSum = mine.reduce((s, b) => s + b.cents, 0) / 100;
   try {
-    const d = await bridge("pvp_cancel", {
-      userid: u.id,
-      round_id: r.id,
-      bet_ids: betIds
-    }, 3, true);
-
+    const d = await bridge("pvp_cancel", {userid: u.id, round_id: r.id, bet_ids: betIds}, 3, true);
     const ids = new Set(betIds);
-    r.bets = r.bets.filter(function (b) { return !ids.has(b.betId); });
-
+    r.bets = r.bets.filter(b => !ids.has(b.betId));
+    // Остался один игрок — отсчёт останавливаем.
+    if (r.phase === "countdown" && aggregate(r).length < 2) {
+      clearTimeout(r.timer); r.timer = null; r.phase = "waiting"; r.endsAt = 0;
+    }
     send(ws, {type: "balance", balance: d.balance});
-    send(ws, {
-      type: "cancel_ok",
-      amount: Number(d.cancelled_amount) || 0,
-      count: Number(d.cancelled_count) || 0,
-      balance: d.balance
-    });
+    send(ws, {type: "cancel_ok",
+      amount: Number(d.cancelled_amount) > 0 ? Number(d.cancelled_amount) : localSum,
+      count: betIds.length, balance: d.balance});
     broadcastState();
   } catch (e) {
     send(ws, {type: "error", message: String(e.message || "Не удалось отменить ставку")});
@@ -230,7 +235,7 @@ async function handleCancelBet(ws) {
 function startCountdown(r) {
   r.phase = "countdown";
   r.endsAt = Date.now() + COUNTDOWN_MS;
-  setTimeout(function () { finishRound(r).catch(function (e) { console.error("finishRound", e); }); }, COUNTDOWN_MS);
+  r.timer = setTimeout(() => { finishRound(r).catch(e => console.error("finishRound", e)); }, COUNTDOWN_MS);
 }
 
 function nextRound() {
@@ -250,36 +255,53 @@ async function settle(payload) {
   }
 }
 
+// Честный выбор победителя: HMAC от seed раунда и состава банка.
+// Проверка: sha256(seed) == commit, затем пересчёт HMAC по составу банка.
+function decideOutcome(r, ps, totalCents) {
+  const digest = crypto.createHmac("sha256", r.seed)
+    .update(r.id + "|" + totalCents + "|" + ps.map(p => p.userid + ":" + p.cents).join(","))
+    .digest();
+  const ticket = Number(digest.readBigUInt64BE(0) % BigInt(totalCents));   // 0 .. totalCents-1
+  let acc = 0, winner = ps[ps.length - 1];
+  for (const p of ps) { acc += p.cents; if (ticket < acc) { winner = p; break; } }
+  return {
+    winner: winner,
+    fraction: (ticket + 0.5) / totalCents,                // точка на круге, 0..1
+    payoutCents: Math.floor(totalCents * (100 - FEE_PCT) / 100)
+  };
+}
+
 async function finishRound(r) {
+  if (r !== round) return;
+  r.timer = null;
   r.phase = "locking";
   broadcastState();
-  // Не начинаем расчёт, пока списание/отмена ставки не завершились.
-  // Apps Script bridge имеет собственные сетевые таймауты и повторные попытки.
-  while (r.pending > 0) await sleep(100);
+  while (r.pending > 0) await sleep(100);       // ждём завершения ставок в обработке
 
   const ps = aggregate(r);
-  if (ps.length < 2) { // некому играть — возвращаем ставки
+  const totalCents = ps.reduce((s, p) => s + p.cents, 0);
+  if (ps.length < 2) {                          // некому играть — возвращаем ставки
     await settle({round_id: r.id, winner: "", payout: 0, bet_ids: []});
     broadcast({type: "info", message: "Недостаточно игроков — ставки возвращены."});
     return nextRound();
   }
 
-  const totalCents = ps.reduce(function (s, p) { return s + p.cents; }, 0);
-  const ticket = crypto.randomInt(0, totalCents);
-  let acc = 0, winner = ps[ps.length - 1];
-  for (let i = 0; i < ps.length; i++) { acc += ps[i].cents; if (ticket < acc) { winner = ps[i]; break; } }
-  const payoutCents = Math.floor(totalCents * (100 - FEE_PCT) / 100);
-  const fraction = (ticket + crypto.randomInt(0, 1000) / 1000) / totalCents; // позиция на колесе, 0..1 по часовой от верха
-
-  r.result = {winner: {userid: winner.userid, name: winner.name}, fraction: fraction, payout: payoutCents / 100, total: totalCents / 100};
-  r.phase = "spin";
-  r.spinEndsAt = Date.now() + SPIN_MS;
+  const out = decideOutcome(r, ps, totalCents);
+  r.result = {
+    winner: {userid: out.winner.userid, name: out.winner.name},
+    fraction: out.fraction, payout: out.payoutCents / 100, total: totalCents / 100
+  };
+  r.phase = "launch";
+  r.launchEndsAt = Date.now() + LAUNCH_MS;
   broadcastState();
 
-  const settleP = settle({round_id: r.id, winner: winner.userid, payout: payoutCents / 100, bet_ids: r.bets.map(function (b) { return b.betId; })});
-  await Promise.all([sleep(SPIN_MS), settleP]);
+  const settleP = settle({
+    round_id: r.id, winner: out.winner.userid, payout: out.payoutCents / 100,
+    bet_ids: r.bets.map(b => b.betId)
+  });
+  await Promise.all([sleep(LAUNCH_MS), settleP]);
 
-  history.unshift({name: winner.name, payout: payoutCents / 100, total: totalCents / 100});
+  history.unshift({name: out.winner.name, payout: out.payoutCents / 100, total: totalCents / 100});
   history = history.slice(0, 10);
   r.phase = "result";
   broadcastState();
@@ -287,23 +309,24 @@ async function finishRound(r) {
   nextRound();
 }
 
-// повтор невыплаченных расчётов
-setInterval(async function () {
+// Повтор невыплаченных расчётов
+setInterval(async () => {
   const list = failedSettles.splice(0, failedSettles.length);
   for (const p of list) await settle(p);
 }, 30000);
 
 // ---------- ПОДКЛЮЧЕНИЯ ----------
-wss.on("connection", function (ws) {
+wss.on("connection", ws => {
   if (wss.clients.size > 1500) return ws.close();
-  ws.isAlive = true; ws.user = null; ws.msgCount = 0; ws.betting = false; ws.authing = false; ws.lastEmote = 0;
-  const authTimer = setTimeout(function () { if (!ws.user) ws.close(); }, 10000);
-  ws.on("pong", function () { ws.isAlive = true; });
-  ws.on("close", function () { clearTimeout(authTimer); });
-  ws.on("error", function () {});
+  ws.isAlive = true; ws.user = null; ws.msgCount = 0;
+  ws.betting = false; ws.cancelling = false; ws.authing = false; ws.lastEmote = 0;
+  const authTimer = setTimeout(() => { if (!ws.user) ws.close(); }, 10000);
+  ws.on("pong", () => { ws.isAlive = true; });
+  ws.on("close", () => clearTimeout(authTimer));
+  ws.on("error", () => {});
 
-  ws.on("message", async function (raw) {
-    if (++ws.msgCount > 20) return ws.close(); // защита от спама (стикеры считаются тоже)
+  ws.on("message", async raw => {
+    if (++ws.msgCount > 20) return ws.close();  // защита от спама
     let m;
     try { m = JSON.parse(String(raw)); } catch (e) { return; }
     try {
@@ -331,16 +354,16 @@ wss.on("connection", function (ws) {
   });
 });
 
-setInterval(function () { wss.clients.forEach(function (c) { c.msgCount = 0; }); }, 1000);
-setInterval(function () { // убираем «мёртвые» соединения и держим связь живой
-  wss.clients.forEach(function (c) {
+setInterval(() => { wss.clients.forEach(c => { c.msgCount = 0; }); }, 1000);
+setInterval(() => {                             // убираем «мёртвые» соединения
+  wss.clients.forEach(c => {
     if (!c.isAlive) return c.terminate();
     c.isAlive = false; c.ping();
   });
 }, 25000);
 
 // ---------- ЗАПУСК ----------
-// При старте возвращаем игрокам ставки раундов, которые оборвались из-за перезапуска сервера.
+// При старте возвращаем ставки раундов, оборвавшихся из-за перезапуска.
 async function recoverLoop() {
   for (;;) {
     try {
@@ -355,5 +378,5 @@ async function recoverLoop() {
     }
   }
 }
-process.on("unhandledRejection", function (e) { console.error("unhandledRejection", e); });
-server.listen(PORT, function () { console.log("PvP-сервер слушает порт", PORT); recoverLoop(); });
+process.on("unhandledRejection", e => console.error("unhandledRejection", e));
+server.listen(PORT, () => { console.log("Ледяная арена: сервер слушает порт", PORT); recoverLoop(); });
