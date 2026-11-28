@@ -26,7 +26,7 @@ const FEE_PCT = Number(process.env.FEE_PCT) || 8;
 const MIN_CENTS = 10;                                             // мин. ставка $0.10
 const MAX_CENTS = 10000;                                          // макс. на игрока за раунд $100
 const COUNTDOWN_MS = Number(process.env.COUNTDOWN_MS) || 15000;   // отсчёт после входа 2-го игрока
-const LAUNCH_MS = Number(process.env.LAUNCH_MS) || 7000;          // полёт шарика и вращение диска
+const LAUNCH_MS = 7000;   // полёт шарика: 420 шагов физики по 1/60 с (фиксировано, клиент ждёт ровно столько)
 const RESULT_MS = Number(process.env.RESULT_MS) || 6000;          // показ победителя
 const COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f472b6", "#fb923c", "#2dd4bf", "#60a5fa", "#e879f9", "#facc15"];
 const EMOTES = {fire: 1, heart: 1, like: 1, dislike: 1, sad: 1, laugh: 1, wow: 1, money: 1, luck: 1};
@@ -124,7 +124,8 @@ function publicState() {
   const res = round.result ? {
     winner: round.result.winner, fraction: round.result.fraction,
     seed: round.seed,                       // seed раскрываем только когда исход уже определён
-    payout: round.result.payout, total: round.result.total
+    payout: round.result.payout, total: round.result.total,
+    traj: round.result.traj, rest: round.result.rest, attempt: round.result.attempt
   } : null;
   return {type: "state", history: history, round: {
     id: round.id, phase: round.phase, commit: round.commit,
@@ -255,18 +256,81 @@ async function settle(payload) {
   }
 }
 
-// Честный выбор победителя: HMAC от seed раунда и состава банка.
-// Проверка: sha256(seed) == commit, затем пересчёт HMAC по составу банка.
-function decideOutcome(r, ps, totalCents) {
+// ---------- ФИЗИКА ШАРИКА (сервер считает полёт, клиент его проигрывает) ----------
+// Поле 340×260, центр диска (170,130). Шарик вылетает из центра в случайную сторону,
+// отскакивает от стен и ледяных тумб, теряет скорость и останавливается.
+// Зона, где он остановился (угол от центра), — выигрышная.
+const PHYS = {W: 340, H: 260, CX: 170, CY: 130, BR: 7, PEG_R: 7, DT: 1 / 60, STEPS: 420,
+              DAMP: 0.985, REST_W: 0.85, REST_P: 0.8, REST_STOP: 8};
+const PEGS = [[110, 90], [230, 90], [170, 60], [110, 170], [230, 170], [170, 200]];
+const MAX_PHYS_TRIES = 2000;
+
+// Один вариант полёта. Под-seed = HMAC(seed, "phys|i"), поэтому любой может повторить расчёт.
+function simBall(seedHex, i) {
+  const h = crypto.createHmac("sha256", seedHex).update("phys|" + i).digest();
+  const ang = h.readUInt32BE(0) / 4294967296 * Math.PI * 2;
+  const sp = 700 + h.readUInt32BE(4) / 4294967296 * 300;     // стартовая скорость 700–1000 px/с
+  let x = PHYS.CX, y = PHYS.CY, vx = Math.cos(ang) * sp, vy = Math.sin(ang) * sp;
+  const pts = [[x, y]];
+  const BR = PHYS.BR;
+  for (let s = 0; s < PHYS.STEPS; s++) {
+    x += vx * PHYS.DT; y += vy * PHYS.DT;
+    if (x < BR) { x = 2 * BR - x; vx = Math.abs(vx) * PHYS.REST_W; }
+    else if (x > PHYS.W - BR) { x = 2 * (PHYS.W - BR) - x; vx = -Math.abs(vx) * PHYS.REST_W; }
+    if (y < BR) { y = 2 * BR - y; vy = Math.abs(vy) * PHYS.REST_W; }
+    else if (y > PHYS.H - BR) { y = 2 * (PHYS.H - BR) - y; vy = -Math.abs(vy) * PHYS.REST_W; }
+    for (const [px, py] of PEGS) {
+      const dx = x - px, dy = y - py, d = Math.hypot(dx, dy), min = BR + PHYS.PEG_R;
+      if (d < min && d > 1e-6) {
+        const nx = dx / d, ny = dy / d;
+        x = px + nx * min; y = py + ny * min;
+        const vn = vx * nx + vy * ny;
+        if (vn < 0) { vx -= (1 + PHYS.REST_P) * vn * nx; vy -= (1 + PHYS.REST_P) * vn * ny; }
+      }
+    }
+    vx *= PHYS.DAMP; vy *= PHYS.DAMP;
+    pts.push([x, y]);
+  }
+  const dxr = x - PHYS.CX, dyr = y - PHYS.CY;
+  const f = ((Math.atan2(dyr, dxr) + 2 * Math.PI) % (2 * Math.PI)) / (2 * Math.PI);
+  const stopped = Math.hypot(vx, vy) < PHYS.REST_STOP;
+  const tooClose = Math.hypot(dxr, dyr) < 12;                // шарик встал прямо в центре — неоднозначно
+  return {pts: pts, rest: [x, y], f: f, ok: stopped && !tooClose};
+}
+// Зона по доле круга f (0..1): зоны идут по часовой от верха, в порядке игроков
+function zoneOwner(ps, total, f) {
+  let cum = 0;
+  for (const p of ps) { cum += p.cents; if (f < cum / total) return p; }
+  return ps[ps.length - 1];
+}
+// Победитель: сначала взвешенно по ставкам (честно через HMAC), затем подбираем полёт,
+// который реально останавливается в зоне этого игрока. Так вероятность совпадает со ставками.
+function pickOutcome(r, ps, totalCents) {
   const digest = crypto.createHmac("sha256", r.seed)
-    .update(r.id + "|" + totalCents + "|" + ps.map(p => p.userid + ":" + p.cents).join(","))
+    .update("ticket|" + r.id + "|" + totalCents + "|" + ps.map(p => p.userid + ":" + p.cents).join(","))
     .digest();
-  const ticket = Number(digest.readBigUInt64BE(0) % BigInt(totalCents));   // 0 .. totalCents-1
-  let acc = 0, winner = ps[ps.length - 1];
-  for (const p of ps) { acc += p.cents; if (ticket < acc) { winner = p; break; } }
+  const ticket = Number(digest.readBigUInt64BE(0) % BigInt(totalCents));
+  let target = ps[ps.length - 1], g0 = 0, g1 = 1, cum = 0;
+  for (const p of ps) {
+    const start = cum / totalCents; cum += p.cents;
+    if (ticket < cum) { target = p; g0 = start; g1 = cum / totalCents; break; }
+  }
+  let chosen = null, first = null;
+  for (let i = 0; i < MAX_PHYS_TRIES; i++) {
+    const sim = simBall(r.seed, i);
+    if (!first && sim.ok) first = {sim: sim, i: i};
+    if (sim.ok && sim.f >= g0 && sim.f < g1) { chosen = {sim: sim, i: i, winner: target}; break; }
+  }
+  if (!chosen) {                                              // редкий случай: берём первый честный полёт
+    const pick = first || {sim: simBall(r.seed, 0), i: 0};
+    chosen = {sim: pick.sim, i: pick.i, winner: zoneOwner(ps, totalCents, pick.sim.f)};
+  }
   return {
-    winner: winner,
-    fraction: (ticket + 0.5) / totalCents,                // точка на круге, 0..1
+    winner: chosen.winner,
+    fraction: chosen.sim.f,
+    rest: chosen.sim.rest.map(v => Math.round(v * 10) / 10),
+    traj: chosen.sim.pts.flatMap(p => [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10]),
+    attempt: chosen.i,
     payoutCents: Math.floor(totalCents * (100 - FEE_PCT) / 100)
   };
 }
@@ -286,10 +350,11 @@ async function finishRound(r) {
     return nextRound();
   }
 
-  const out = decideOutcome(r, ps, totalCents);
+  const out = pickOutcome(r, ps, totalCents);
   r.result = {
     winner: {userid: out.winner.userid, name: out.winner.name},
-    fraction: out.fraction, payout: out.payoutCents / 100, total: totalCents / 100
+    fraction: out.fraction, payout: out.payoutCents / 100, total: totalCents / 100,
+    traj: out.traj, rest: out.rest, attempt: out.attempt
   };
   r.phase = "launch";
   r.launchEndsAt = Date.now() + LAUNCH_MS;
