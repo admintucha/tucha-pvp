@@ -43,13 +43,14 @@ const EMO_IDS = ["fire", "heart", "like", "dislike", "sad", "laugh", "wow", "mon
 const money = v => Math.round((Number(v) || 0) * 100) / 100;
 const uuid = () => crypto.randomUUID();
 const BOT_ID = "bot_tucha", BOT_NAME = "Туча бот";
-// «Туча бот» повторяет каждую ставку игроков сразу. Его деньги — банка (в таблице у него нет баланса).
+// «Туча бот» ставит САМ и ПЕРВЫМ в начале каждого раунда: случайная сумма от $0.20 до $2.00 (шаг $0.05).
+// Когда ставят игроки, бот ничего не добавляет и не меняет — его ставка остаётся такой, как была.
+// Его деньги — банка (в таблице у него нет баланса).
+const BOT_MIN = 0.2, BOT_MAX = 2;
+function botAmount() { return money(crypto.randomInt(Math.round(BOT_MIN * 20), Math.round(BOT_MAX * 20) + 1) * 0.05); }
 function botSync() {
-  const humans = round.players.filter(p => p.userid !== BOT_ID);
-  round.players = humans;
-  if (!humans.length) return;
-  const sum = money(humans.reduce((s, p) => s + p.amount, 0));
-  round.players.push({ userid: BOT_ID, name: BOT_NAME, photo: "", color: "#38bdf8", amount: sum, bets: [], bot: true });
+  if (!round || round.players.some(p => p.userid === BOT_ID)) return;
+  round.players.unshift({ userid: BOT_ID, name: BOT_NAME, photo: "", color: "#38bdf8", amount: botAmount(), bets: [], bot: true });
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 function log() { console.log.apply(console, [new Date().toISOString()].concat([].slice.call(arguments))); }
@@ -137,6 +138,7 @@ function newRound() {
     rot: crypto.randomInt(0, 1000000) / 1000000,   // случайный поворот поля: зоны каждый раунд в новых местах
     result: null, settled: false
   };
+  botSync();                          // бот делает свою ставку сразу, до игроков
   broadcast();
 }
 const total = () => money(round.players.reduce((s, p) => s + p.amount, 0));
