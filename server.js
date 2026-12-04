@@ -31,17 +31,26 @@ const PORT = Number(process.env.PORT) || 3000;
 const TEST_MODE = process.env.NODE_ENV === "test";   // только для локальных тестов: без проверки Telegram
 
 const FEE_PERCENT = Number(process.env.FEE_PERCENT) || 8;
-const COUNTDOWN_MS = Number(process.env.COUNTDOWN_MS) || 15000;  // отсчёт после входа второго игрока
+const COUNTDOWN_MS = Number(process.env.COUNTDOWN_MS) || 8000;  // отсчёт после входа второго игрока
 const LOCK_MS = Number(process.env.LOCK_MS) || 800;              // «ставки закрыты»
 const LAUNCH_MS = Number(process.env.LAUNCH_MS) || 8500;         // стрелка 1.5 с + полёт 7 с
 const RESULT_MS = Number(process.env.RESULT_MS) || 6000;         // показ победителя до нового раунда
-const MIN_BET = 0.1, MAX_BET = 100;                              // за раунд на игрока (как в Code.gs: 0.10…100 на ставку)
+const MIN_BET = 0.2, MAX_BET = 1;                              // за раунд на игрока (как в Code.gs: 0.10…100 на ставку)
 const HISTORY_MAX = 10;
 const COLORS = ["#ef4444", "#3b82f6", "#f59e0b", "#22c55e", "#a855f7", "#ec4899", "#14b8a6", "#f97316", "#06b6d4", "#84cc16"];
 const EMO_IDS = ["fire", "heart", "like", "dislike", "sad", "laugh", "wow", "money", "luck"];
 
 const money = v => Math.round((Number(v) || 0) * 100) / 100;
 const uuid = () => crypto.randomUUID();
+const BOT_ID = "bot_tucha", BOT_NAME = "Туча бот";
+// «Туча бот» повторяет каждую ставку игроков сразу. Его деньги — банка (в таблице у него нет баланса).
+function botSync() {
+  const humans = round.players.filter(p => p.userid !== BOT_ID);
+  round.players = humans;
+  if (!humans.length) return;
+  const sum = money(humans.reduce((s, p) => s + p.amount, 0));
+  round.players.push({ userid: BOT_ID, name: BOT_NAME, photo: "", color: "#38bdf8", amount: sum, bets: [], bot: true });
+}
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 function log() { console.log.apply(console, [new Date().toISOString()].concat([].slice.call(arguments))); }
 
@@ -171,6 +180,7 @@ function onBet(ws, amount) {
     }
     if (!p) { p = { userid: ws.userid, name: ws.name, photo: ws.photo, color: pickColor(), amount: 0, bets: [] }; round.players.push(p); }
     p.amount = money(p.amount + amount); p.bets.push({ id: betId, amount: amount });
+    botSync();
     sendBalance(ws.userid, r.balance);
     send(ws, { type: "bet_ok" });
     if (round.phase === "waiting" && round.players.length >= 2) startCountdown();
@@ -186,6 +196,7 @@ function onCancel(ws) {
     const r = await bridge("pvp_cancel", { userid: ws.userid, round_id: round.id, bet_ids: p.bets.map(b => b.id) });
     if (!inBetting()) return;       // раунд успел закрыться — расчёт сам разберётся
     round.players = round.players.filter(x => x.userid !== ws.userid);
+    botSync();
     if (round.phase === "countdown" && round.players.length < 2) { clearTimeout(timer); round.phase = "waiting"; round.endsAt = 0; }
     sendBalance(ws.userid, r.balance);
     send(ws, { type: "cancel_ok", amount: money(r.cancelled_amount) });
@@ -229,7 +240,8 @@ async function lockRound() {
 async function settleWithRetry() {
   const allBets = [];
   round.players.forEach(p => p.bets.forEach(b => allBets.push(b.id)));
-  const payload = { round_id: round.id, winner: round.result.winner.userid, payout: round.result.payout, bet_ids: allBets, bonus: 0 };
+  const botRow = round.players.find(p => p.userid === BOT_ID), botWon = round.result.winner.userid === BOT_ID;
+  const payload = { round_id: round.id, winner: botWon ? (round.players.find(p => p.userid !== BOT_ID) || {}).userid : round.result.winner.userid, payout: botWon ? 0 : round.result.payout, bet_ids: allBets, bonus: botWon ? 0 : (botRow ? botRow.amount : 0) };
   for (let i = 0; i < 6; i++) {
     try { return await bridge("pvp_settle", payload); }
     catch (e) { log("settle attempt", i + 1, "failed:", e.message); await sleep(2000); }
