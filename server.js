@@ -35,7 +35,7 @@ const COUNTDOWN_MS = Number(process.env.COUNTDOWN_MS) || 8000;  // отсчёт 
 const LOCK_MS = Number(process.env.LOCK_MS) || 800;              // «ставки закрыты»
 const LAUNCH_MS = Number(process.env.LAUNCH_MS) || 8500;         // стрелка 1.5 с + полёт 7 с
 const RESULT_MS = Number(process.env.RESULT_MS) || 6000;         // показ победителя до нового раунда
-const MIN_BET = 0.2, MAX_BET = 1;                              // за раунд на игрока (как в Code.gs: 0.10…100 на ставку)
+const MIN_BET = 0.2, MAX_BET = 200;                            // за раунд на игрока (в Code.gs pvp_bet тоже до $200)
 const HISTORY_MAX = 10;
 const COLORS = ["#ef4444", "#3b82f6", "#f59e0b", "#22c55e", "#a855f7", "#ec4899", "#14b8a6", "#f97316", "#06b6d4", "#84cc16"];
 const EMO_IDS = ["fire", "heart", "like", "dislike", "sad", "laugh", "wow", "money", "luck"];
@@ -43,13 +43,16 @@ const EMO_IDS = ["fire", "heart", "like", "dislike", "sad", "laugh", "wow", "mon
 const money = v => Math.round((Number(v) || 0) * 100) / 100;
 const uuid = () => crypto.randomUUID();
 const BOT_ID = "bot_tucha", BOT_NAME = "Туча бот";
-// «Туча бот» ставит САМ и ПЕРВЫМ в начале каждого раунда: случайная сумма от $0.20 до $2.00 (шаг $0.05).
+// «Туча бот» ставит САМ и ПЕРВЫМ, но только в каждой 3-й игре (3-я, 6-я, 9-я…): случайная сумма от $0.10 до $2.00 (шаг $0.05).
+// В остальных играх бота нет — раунд стартует, когда ставят двое живых игроков.
 // Когда ставят игроки, бот ничего не добавляет и не меняет — его ставка остаётся такой, как была.
 // Его деньги — банка (в таблице у него нет баланса).
-const BOT_MIN = 0.2, BOT_MAX = 2;
+const BOT_MIN = 0.1, BOT_MAX = 2, BOT_EVERY = 3;
+let gamesDone = 0;                                   // сколько раундов уже доиграно до конца
+function botDue() { return gamesDone % BOT_EVERY === BOT_EVERY - 1; }
 function botAmount() { return money(crypto.randomInt(Math.round(BOT_MIN * 20), Math.round(BOT_MAX * 20) + 1) * 0.05); }
 function botSync() {
-  if (!round || round.players.some(p => p.userid === BOT_ID)) return;
+  if (!round || !botDue() || round.players.some(p => p.userid === BOT_ID)) return;
   round.players.unshift({ userid: BOT_ID, name: BOT_NAME, photo: "", color: "#38bdf8", amount: botAmount(), bets: [], bot: true });
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -255,7 +258,7 @@ async function settleWithRetry() {
 
 async function finishRound() {
   const res = await (round.settleP || settleWithRetry());
-  round.phase = "result"; round.settled = true;
+  round.phase = "result"; round.settled = true; gamesDone++;
   if (res && res.balances) Object.keys(res.balances).forEach(uid => sendBalance(uid, res.balances[uid]));
   history.unshift({ name: round.result.winner.name, payout: round.result.payout, total: total() });
   history = history.slice(0, HISTORY_MAX);
@@ -316,7 +319,7 @@ setInterval(() => { wss.clients.forEach(ws => { if (!ws.alive) return ws.termina
     }
   }
   newRound();
-  server.listen(PORT, () => log("Ice Arena server on :" + PORT, "fee", FEE_PERCENT + "%", "launch", LAUNCH_MS + "ms"));
+  server.listen(PORT, () => log("Ice Arena server on :" + PORT, "fee", FEE_PERCENT + "%", "maxBet", MAX_BET, "launch", LAUNCH_MS + "ms"));
 })();
 
 process.on("unhandledRejection", e => log("unhandledRejection", e && e.message));
