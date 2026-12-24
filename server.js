@@ -267,7 +267,27 @@ async function finishRound() {
 }
 
 // ---------- WebSocket ----------
-const server = http.createServer((req, res) => { res.writeHead(200, { "Content-Type": "text/plain" }); res.end("ice-arena ok"); });
+// Реле Telegram → Apps Script: GAS отвечает на POST редиректом 302, а Telegram его не принимает.
+const HOOK_SECRET = String(process.env.TG_WEBHOOK_SECRET || "").trim();
+const PUBLIC_URL = String(process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/+$/, "");
+const server = http.createServer((req, res) => {
+  if (!(HOOK_SECRET && req.method === "POST" && req.url === "/tg/" + HOOK_SECRET)) { res.writeHead(200, { "Content-Type": "text/plain" }); return res.end("ice-arena ok"); }
+  const chunks = [];
+  req.on("data", c => chunks.push(c));
+  req.on("end", async () => {
+    try {
+      const r = await fetch(WEBAPP_URL + "?tg=" + encodeURIComponent(HOOK_SECRET), { method: "POST", headers: { "Content-Type": "application/json" }, body: Buffer.concat(chunks) });
+      const d = await r.json();
+      if (!d.ok) throw new Error("GAS: " + JSON.stringify(d));
+      res.writeHead(200); res.end("ok");
+    } catch (e) { log("tg relay error", e.message); res.writeHead(500); res.end("retry"); }
+  });
+});
+if (HOOK_SECRET && PUBLIC_URL && BOT_TOKEN) {
+  fetch("https://api.telegram.org/bot" + BOT_TOKEN + "/setWebhook", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: PUBLIC_URL + "/tg/" + HOOK_SECRET, allowed_updates: ["pre_checkout_query", "message"] }) })
+    .then(r => r.json()).then(d => log("setWebhook", JSON.stringify(d))).catch(e => log("setWebhook error", e.message));
+}
 const wss = new WebSocketServer({ server: server, maxPayload: 4096 });
 
 wss.on("connection", ws => {
