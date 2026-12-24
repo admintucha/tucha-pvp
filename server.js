@@ -47,7 +47,7 @@ const BOT_ID = "bot_tucha", BOT_NAME = "Туча бот";
 // В остальных играх бота нет — раунд стартует, когда ставят двое живых игроков.
 // Когда ставят игроки, бот ничего не добавляет и не меняет — его ставка остаётся такой, как была.
 // Его деньги — банка (в таблице у него нет баланса).
-const BOT_MIN = 0.1, BOT_MAX = 2, BOT_EVERY = 3;
+const BOT_MIN = 0.1, BOT_MAX = 5, BOT_EVERY = 1;
 let gamesDone = 0;                                   // сколько раундов уже доиграно до конца
 function botDue() { return gamesDone % BOT_EVERY === BOT_EVERY - 1; }
 function botAmount() { return money(crypto.randomInt(Math.round(BOT_MIN * 20), Math.round(BOT_MAX * 20) + 1) * 0.05); }
