@@ -47,14 +47,19 @@ const BOT_ID = "bot_tucha", BOT_NAME = "Туча бот";
 // В остальных играх бота нет — раунд стартует, когда ставят двое живых игроков.
 // Когда ставят игроки, бот ничего не добавляет и не меняет — его ставка остаётся такой, как была.
 // Его деньги — банка (в таблице у него нет баланса).
-const BOT_MIN = 0.1, BOT_MAX = 5, BOT_EVERY = 1;
+const BOT_MIN = 0.1, BOT_MAX = 5, BOT_EVERY = 3;
 let gamesDone = 0;                                   // сколько раундов уже доиграно до конца
 function botDue() { return gamesDone % BOT_EVERY === BOT_EVERY - 1; }
 function botAmount() { return money(crypto.randomInt(Math.round(BOT_MIN * 20), Math.round(BOT_MAX * 20) + 1) * 0.05); }
 function botSync() {
-  if (!round || !botDue() || round.players.some(p => p.userid === BOT_ID)) return;
-  round.players.unshift({ userid: BOT_ID, name: BOT_NAME, photo: "", color: "#38bdf8", amount: botAmount(), bets: [], bot: true });
+  if (!round) return;
+  const add = (id, name, color) => {
+    if (!round.players.some(p => p.userid === id)) round.players.push({ userid: id, name, photo: "", color, amount: botAmount(), bets: [], bot: true });
+  };
+  add(BOT_ID, BOT_NAME, "#38bdf8");
+  if (botDue()) add("bot_tucha_2", "Снежок бот", "#f59e0b");   // каждый 3-й раунд
 }
+const humans = () => round.players.filter(p => !p.bot).length;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 function log() { console.log.apply(console, [new Date().toISOString()].concat([].slice.call(arguments))); }
 
@@ -188,7 +193,7 @@ function onBet(ws, amount) {
     botSync();
     sendBalance(ws.userid, r.balance);
     send(ws, { type: "bet_ok" });
-    if (round.phase === "waiting" && round.players.length >= 2) startCountdown();
+    if (round.phase === "waiting" && humans() > 0 && round.players.length >= 2) startCountdown();
     broadcast();
   });
 }
@@ -202,7 +207,7 @@ function onCancel(ws) {
     if (!inBetting()) return;       // раунд успел закрыться — расчёт сам разберётся
     round.players = round.players.filter(x => x.userid !== ws.userid);
     botSync();
-    if (round.phase === "countdown" && round.players.length < 2) { clearTimeout(timer); round.phase = "waiting"; round.endsAt = 0; }
+    if (round.phase === "countdown" && humans() === 0) { clearTimeout(timer); round.phase = "waiting"; round.endsAt = 0; }
     sendBalance(ws.userid, r.balance);
     send(ws, { type: "cancel_ok", amount: money(r.cancelled_amount) });
     broadcast();
@@ -226,7 +231,7 @@ function pickWinner() {
 }
 
 async function lockRound() {
-  if (round.players.length < 2) { round.phase = "waiting"; round.endsAt = 0; broadcast(); return; }
+  if (humans() === 0 || round.players.length < 2) { round.phase = "waiting"; round.endsAt = 0; broadcast(); return; }
   round.phase = "locking"; broadcast();
   await sleep(LOCK_MS);
   const winner = pickWinner();
@@ -245,8 +250,9 @@ async function lockRound() {
 async function settleWithRetry() {
   const allBets = [];
   round.players.forEach(p => p.bets.forEach(b => allBets.push(b.id)));
-  const botRow = round.players.find(p => p.userid === BOT_ID), botWon = round.result.winner.userid === BOT_ID;
-  const payload = { round_id: round.id, winner: botWon ? (round.players.find(p => p.userid !== BOT_ID) || {}).userid : round.result.winner.userid, payout: botWon ? 0 : round.result.payout, bet_ids: allBets, bonus: botWon ? 0 : (botRow ? botRow.amount : 0) };
+  const botWon = !!(round.players.find(p => p.userid === round.result.winner.userid) || {}).bot;
+  const botSum = money(round.players.filter(p => p.bot).reduce((s, p) => s + p.amount, 0));
+  const payload = { round_id: round.id, winner: botWon ? (round.players.find(p => !p.bot) || {}).userid : round.result.winner.userid, payout: botWon ? 0 : round.result.payout, bet_ids: allBets, bonus: botWon ? 0 : botSum };
   for (let i = 0; i < 6; i++) {
     try { return await bridge("pvp_settle", payload); }
     catch (e) { log("settle attempt", i + 1, "failed:", e.message); await sleep(2000); }
