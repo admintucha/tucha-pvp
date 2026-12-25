@@ -184,8 +184,9 @@ function onBet(ws, amount) {
     const betId = round.id + ":" + uuid();
     let r;
     try { r = await bridge("pvp_bet", { userid: ws.userid, round_id: round.id, bet_id: betId, amount: amount }); }
-    catch (e) { // ответ мог потеряться уже после списания — отменяем эту ставку
-      await bridge("pvp_cancel", { userid: ws.userid, round_id: round.id, bet_ids: [betId] }).catch(err => log("cancel failed", betId, err.message));
+    catch (e) {
+      // ответ мог потеряться уже после списания: пробуем вернуть именно эту ставку
+      await bridge("pvp_cancel", { userid: ws.userid, round_id: round.id, bet_ids: [betId] }).catch(() => {});
       throw e;
     }
     // за время запроса раунд мог закрыться — тогда возвращаем ставку
@@ -302,7 +303,6 @@ if (HOOK_SECRET && PUBLIC_URL && BOT_TOKEN) {
 const wss = new WebSocketServer({ server: server, maxPayload: 4096 });
 
 wss.on("connection", ws => {
-  if (!round) return ws.close(); // сервер ещё запускается, клиент переподключится сам
   ws.authed = false; ws.alive = true; ws.msgs = []; ws.lastEmo = 0;
   clients.add(ws);
   const kill = setTimeout(() => { if (!ws.authed) ws.close(); }, 10000);   // без авторизации за 10 с — отключаем
@@ -316,6 +316,7 @@ wss.on("connection", ws => {
     let m; try { m = JSON.parse(String(raw)); } catch (e) { return; }
     try {
       if (m.type === "auth") {
+        if (!round) { send(ws, { type: "error", message: "Арена запускается, подожди несколько секунд." }); return ws.close(); }
         const u = verifyInitData(m.initData);
         ws.userid = u.userid; ws.name = u.name; ws.photo = u.photo; ws.authed = true;
         let bal; try { bal = (await bridge("pvp_balance", { userid: u.userid })).balance; } catch (e) { send(ws, { type: "error", message: e.message }); return ws.close(); }
@@ -341,6 +342,7 @@ setInterval(() => { wss.clients.forEach(ws => { if (!ws.alive) return ws.termina
 
 // ---------- старт ----------
 (async function start() {
+  // порт открываем сразу, иначе хостинг может решить, что сервер завис, и перезапускать его
   server.listen(PORT, () => log("Ice Arena server on :" + PORT, "fee", FEE_PERCENT + "%", "maxBet", MAX_BET, "launch", LAUNCH_MS + "ms"));
   log("Настройки: TELEGRAM_BOT_TOKEN " + (BOT_TOKEN ? "найден" : "НЕ НАЙДЕН") + ", WEBAPP_URL " + (WEBAPP_URL ? "найден" : "НЕ НАЙДЕН") + ", PVP_SECRET " + (PVP_SECRET ? "найден" : "НЕ НАЙДЕН"));
   if (!TEST_MODE) await selfCheck();
